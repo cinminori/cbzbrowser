@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>條漫 CBZ 閱讀器</title>
+<style>
+/* 版面：頂端一條工具列，下方單欄直向長條；色調為偏藍的灰階加青綠強調色 */
+:root{--bg:#eef0f3;--panel:#ffffff;--ink:#1b2430;--muted:#5d6878;--line:#d5dae1;--accent:#0f766e;--accent-ink:#ffffff;--stage:#dfe3e8;
+--font:"PingFang TC","Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif;--w:720px;--gap:0px}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12161c;--panel:#1b2129;--ink:#e6eaf0;--muted:#98a3b3;--line:#2e3743;--accent:#4fd1c0;--accent-ink:#06211e;--stage:#0b0e12;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#12161c;--panel:#1b2129;--ink:#e6eaf0;--muted:#98a3b3;--line:#2e3743;--accent:#4fd1c0;--accent-ink:#06211e;--stage:#0b0e12;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--stage);color:var(--ink);font:15px/1.6 var(--font)}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.bar{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px 16px;background:var(--panel);border-bottom:1px solid var(--line);transition:transform .2s}
+.bar.away{transform:translateY(-100%)}
+.btn{padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:var(--panel);cursor:pointer}
+.btn:hover:not(:disabled){border-color:var(--accent)}
+.btn:disabled{opacity:.4;cursor:default}
+.btn.main{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+#chapter{max-width:min(46vw,280px);padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel)}
+.opt{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
+.opt input[type=range]{width:110px;accent-color:var(--accent)}
+.opt input[type=checkbox]{accent-color:var(--accent)}
+#count{margin-left:auto;color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+</style>
+<header class="bar" id="bar">
+  <button class="btn main" id="open" type="button">開啟檔案</button>
+  <input id="file" type="file" accept=".cbz,.zip" multiple hidden>
+  <button class="btn" id="prev" type="button" disabled>上一話</button>
+  <select id="chapter" aria-label="選擇檔案" hidden></select>
+  <button class="btn" id="next" type="button" disabled>下一話</button>
+  <label class="opt" for="width">寬度<input id="width" type="range" min="320" max="1400" step="20" value="720"></label>
+  <label class="opt" for="gap"><input id="gap" type="checkbox">圖片留間距</label>
+  <span id="count" aria-live="polite"></span>
+</header>
+
+<style>
+.empty{max-width:560px;margin:10vh auto;padding:0 16px}
+.drop{padding:40px 24px;border:2px dashed var(--line);border-radius:12px;background:var(--bg);text-align:center}
+body.over .drop{border-color:var(--accent)}
+.drop h1{margin:0 0 8px;font-size:22px;text-wrap:balance}
+.drop p{margin:0 0 6px;color:var(--muted)}
+.drop .btn{margin-top:14px}
+#msg{margin-top:14px;color:var(--muted);text-align:center;min-height:1.6em}
+#msg.err{color:#c2410c}
+</style>
+<section class="empty" id="empty">
+  <div class="drop">
+    <h1>把 cbz 檔拖進來，直接往下捲著看</h1>
+    <p>可以一次選很多話，會依檔名排序，看完一話接下一話。</p>
+    <p>檔案只在你的瀏覽器裡解開，不會上傳到任何地方。</p>
+    <button class="btn main" id="open2" type="button">選擇 cbz 檔</button>
+  </div>
+  <p id="msg"></p>
+</section>
+
+<style>
+#strip{display:flex;flex-direction:column;gap:var(--gap);width:100%;max-width:var(--w);margin:0 auto}
+.pg{min-height:70vh;background:var(--bg)}
+.pg.done{min-height:0;background:none}
+.pg img{display:block;width:100%;height:auto}
+.tail{display:flex;justify-content:center;gap:12px;padding:32px 16px 64px;max-width:var(--w);margin:0 auto}
+</style>
+<main id="strip" hidden></main>
+<div class="tail" id="tail" hidden>
+  <button class="btn" id="top" type="button">回到開頭</button>
+  <button class="btn main" id="next2" type="button">下一話</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var IMG=/\.(jpe?g|png|gif|webp|avif|bmp)$/i;
+  var MIME={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',gif:'image/gif',webp:'image/webp',avif:'image/avif',bmp:'image/bmp'};
+  var sorter=new Intl.Collator('zh-Hant',{numeric:true,sensitivity:'base'});
+  var files=[],cur=-1,token=0,urls=[],pages=[],observer=null,curPage=0;
+
+  function store(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){return null}}
+  function say(t,err){$('msg').textContent=t||'';$('msg').className=err?'err':''}
+
+  // 設定
+  function setWidth(v){document.documentElement.style.setProperty('--w',v+'px');$('width').value=v}
+  function setGap(on){document.documentElement.style.setProperty('--gap',on?'12px':'0px');$('gap').checked=on}
+  setWidth(parseInt(store('cbz-width'),10)||720);
+  setGap(store('cbz-gap')==='1');
+  $('width').addEventListener('input',function(){setWidth(this.value);store('cbz-width',this.value)});
+  $('gap').addEventListener('change',function(){setGap(this.checked);store('cbz-gap',this.checked?'1':'0')});
+
+  // 開檔
+  function pick(){$('file').click()}
+  $('open').addEventListener('click',pick);
+  $('open2').addEventListener('click',pick);
+  $('file').addEventListener('change',function(){take(this.files);this.value=''});
+  document.addEventListener('dragover',function(e){e.preventDefault();document.body.classList.add('over')});
+  document.addEventListener('dragleave',function(e){if(!e.relatedTarget)document.body.classList.remove('over')});
+  document.addEventListener('drop',function(e){e.preventDefault();document.body.classList.remove('over');take(e.dataTransfer.files)});
+
+  function take(list){
+    var all=Array.prototype.slice.call(list||[]);
+    var ok=all.filter(function(f){return /\.(cbz|zip)$/i.test(f.name)});
+    if(!ok.length){
+      var rar=all.some(function(f){return /\.(cbr|rar)$/i.test(f.name)});
+      showEmpty(rar?'cbr（rar 格式）目前打不開，請先轉成 cbz 再試。':'請選副檔名是 .cbz 或 .zip 的檔案。',true);
+      return;
+    }
+    ok.sort(function(a,b){return sorter.compare(a.name,b.name)});
+    files=ok;
+    var sel=$('chapter');sel.innerHTML='';
+    files.forEach(function(f,i){var o=document.createElement('option');o.value=i;o.textContent=f.name.replace(/\.(cbz|zip)$/i,'');sel.appendChild(o)});
+    sel.hidden=false;
+    load(0,true);
+  }
+
+  function showEmpty(text,err){
+    $('strip').hidden=true;$('tail').hidden=true;$('empty').hidden=false;$('count').textContent='';
+    say(text,err);
+  }
+
+  function cleanup(){
+    if(observer){observer.disconnect();observer=null}
+    urls.forEach(function(u){URL.revokeObjectURL(u)});urls=[];pages=[];
+    $('strip').innerHTML='';
+  }
+
+  function load(i,restore){
+    if(i<0||i>=files.length)return;
+    var my=++token,f=files[i];
+    cur=i;$('chapter').value=i;
+    $('prev').disabled=i===0;$('next').disabled=i===files.length-1;
+    cleanup();
+    showEmpty('正在開啟「'+f.name+'」…');
+    JSZip.loadAsync(f).then(function(zip){
+      if(my!==token)return;
+      var entries=Object.keys(zip.files).map(function(k){return zip.files[k]}).filter(function(e){
+        var base=e.name.split('/').pop();
+        return !e.dir&&IMG.test(base)&&base.charAt(0)!=='.'&&e.name.indexOf('__MACOSX')===-1;
+      });
+      if(!entries.length){showEmpty('「'+f.name+'」裡面找不到圖片。',true);return}
+      entries.sort(function(a,b){return sorter.compare(a.name,b.name)});
+      build(entries,f.name,restore);
+    }).catch(function(){
+      if(my!==token)return;
+      showEmpty('「'+f.name+'」打不開，可能不是有效的 cbz（zip）壓縮檔，或檔案有加密。',true);
+    });
+  }
+
+  function build(entries,name,restore){
+    var strip=$('strip'),my=token;
+    observer=new IntersectionObserver(function(items){
+      items.forEach(function(it){
+        if(!it.isIntersecting)return;
+        observer.unobserve(it.target);
+        var el=it.target,entry=entries[+el.dataset.i];
+        entry.async('blob').then(function(b){
+          if(my!==token)return;
+          var ext=entry.name.split('.').pop().toLowerCase();
+          var url=URL.createObjectURL(new Blob([b],{type:MIME[ext]||'image/jpeg'}));
+          urls.push(url);
+          var img=new Image();
+          img.alt='第 '+(+el.dataset.i+1)+' 張';
+          img.onload=function(){el.classList.add('done')};
+          img.src=url;el.appendChild(img);
+        }).catch(function(){el.textContent='這張圖讀不出來';el.style.padding='16px'});
+      });
+    },{rootMargin:'2000px 0px'});
+    entries.forEach(function(e,i){
+      var d=document.createElement('div');d.className='pg';d.dataset.i=i;
+      strip.appendChild(d);pages.push(d);
+    });
+    $('empty').hidden=true;strip.hidden=false;$('tail').hidden=false;
+    $('next2').hidden=cur===files.length-1;
+    var start=restore?Math.min(parseInt(store('cbz-pos:'+name),10)||0,pages.length-1):0;
+    if(start>0)pages[start].scrollIntoView();else window.scrollTo(0,0);
+    curPage=start;showCount();
+    pages.forEach(function(p){observer.observe(p)});
+  }
+
+  function showCount(){$('count').textContent=pages.length?(curPage+1)+' / '+pages.length:''}
+
+  // 捲動：記錄看到第幾張、往下捲時收起工具列
+  var lastY=0,ticking=false;
+  window.addEventListener('scroll',function(){
+    if(ticking)return;ticking=true;
+    requestAnimationFrame(function(){
+      ticking=false;
+      var y=window.scrollY;
+      $('bar').classList.toggle('away',y>lastY&&y>120&&!$('strip').hidden);
+      lastY=y;
+      if(!pages.length)return;
+      var mark=window.innerHeight*0.3,lo=0,hi=pages.length-1;
+      while(lo<hi){var mid=(lo+hi+1)>>1;if(pages[mid].getBoundingClientRect().top<=mark)lo=mid;else hi=mid-1}
+      if(lo!==curPage){curPage=lo;showCount();if(files[cur])store('cbz-pos:'+files[cur].name,String(lo))}
+    });
+  },{passive:true});
+
+  function go(d){$('bar').classList.remove('away');load(cur+d,false)}
+  $('prev').addEventListener('click',function(){go(-1)});
+  $('next').addEventListener('click',function(){go(1)});
+  $('next2').addEventListener('click',function(){go(1)});
+  $('chapter').addEventListener('change',function(){load(+this.value,true)});
+  $('top').addEventListener('click',function(){window.scrollTo(0,0)});
+})();
+</script>
+</body>
+</html>
